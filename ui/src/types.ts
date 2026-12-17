@@ -87,6 +87,8 @@ export interface Report {
   maxSpeedXy: number;
   maxSpeedZ: number;
   maxAcceleration: number;
+  /** m/s³; ArduCopter needs PSC_*_JERK at least this high. */
+  maxJerk: number;
   maxRadius: number;
 }
 export interface ShowInfo {
@@ -104,10 +106,12 @@ export interface ShowInfo {
   music: Music | null;
   report: Report;
 }
-export interface ShowData { info: ShowInfo; pos: Float32Array; col: Uint8Array }
+export interface ShowData { info: ShowInfo; eval: import('./engine').Evaluator }
 
 export interface Stage { id: string; label: string; status: 'ok' | 'todo' | 'wait' | 'error'; detail: string }
 export interface Unit {
+  /** Index in the fleet (and in the binary frame). */
+  i: number;
   id: string;
   slot: number | null;
   state: number;
@@ -142,6 +146,10 @@ export interface LiveStatus {
     name: string; n: number; duration: number; revision: number; segments: Segment[];
     minDistance: number; radius: number; maxAltitude: number;
   } | null;
+  /** For big fleets `units` lists only drones that need attention. */
   units: Unit[];
+  partial: boolean;
+  fleet: { n: number; air: number; states: number[]; battery: { min: number; avg: number; hist: number[] } };
+  exec: 'sim' | 'stream' | 'onboard';
   alerts: Alert[];
 }

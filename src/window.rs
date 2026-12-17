@@ -32,7 +32,7 @@ pub fn open(url: &str, busy: impl Fn() -> bool + 'static) -> anyhow::Result<()> 
     #[cfg(target_os = "macos")]
     let _menu = menu(events.create_proxy());
     let window = WindowBuilder::new()
-        .with_title("Kawanan")
+        .with_title("Drone Studio")
         .with_theme(Some(tao::window::Theme::Dark))
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
         .with_min_inner_size(LogicalSize::new(1024.0, 680.0))
@@ -61,7 +61,7 @@ pub fn open(url: &str, busy: impl Fn() -> bool + 'static) -> anyhow::Result<()> 
         *flow = ControlFlow::Wait;
         if matches!(event, Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(Quit)) {
             if busy() {
-                let _ = view.evaluate_script("window.dispatchEvent(new Event('kawanan-tutup-ditolak'))");
+                let _ = view.evaluate_script("window.dispatchEvent(new Event('ds-close-refused'))");
             } else {
                 *flow = ControlFlow::Exit;
             }
@@ -73,9 +73,9 @@ pub fn open(url: &str, busy: impl Fn() -> bool + 'static) -> anyhow::Result<()> 
 #[cfg(target_os = "macos")]
 fn menu(proxy: tao::event_loop::EventLoopProxy<Quit>) -> muda::Menu {
     use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem as P, Submenu};
-    let app = Submenu::new("Kawanan", true);
+    let app = Submenu::new("Drone Studio", true);
     // Bukan item keluar bawaan: itu langsung mematikan proses tanpa bertanya.
-    let quit = MenuItem::new("Keluar dari Kawanan", true, "Cmd+Q".parse().ok());
+    let quit = MenuItem::new("Keluar dari Drone Studio", true, "Cmd+Q".parse().ok());
     let id = quit.id().clone();
     let proxy = std::sync::Mutex::new(proxy);
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {

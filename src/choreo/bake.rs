@@ -1,16 +1,19 @@
-//! Mengubah proyek menjadi pertunjukan siap terbang: posisi dan warna setiap
-//! drone pada laju cuplik tetap.
+//! Turns a project into a flyable show: formations, the assignment of drones
+//! to formation points, and timed pieces of motion between them. The result
+//! is a [`show_core::Plan`], evaluated analytically wherever positions are
+//! needed; nothing is pre-sampled per frame.
 
-use super::{assign::assign, closest_pair, cruise, ease, font, lerp3, light::{Painter, Rgb, mix}, shapes::{self, Formation, rotate_z}};
+use super::{assign::assign_checked, closest_pair, font, shapes::{self, Formation}};
 use crate::model::*;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::f64::consts::{PI, TAU};
+use show_core::{Piece, PieceKind, Plan, Source, Stage, light::{LightKind as CoreLight, Painter}, math::{cruise, lerp3}, motion::{Motion as CoreMotion, MotionKind as CoreKind}};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Segment {
-    /// takeoff | transition | hold | return | landing | show
+    /// takeoff | transition | hold | return | landing
     pub kind: &'static str,
     pub name: String,
     pub start: f64,
@@ -18,15 +21,14 @@ pub struct Segment {
     pub scene: Option<usize>,
 }
 
-/// Pertunjukan hasil kompilasi. Data disusun per bingkai, lalu per drone.
+/// A compiled show. `source` is the single truth for positions and colours.
 #[derive(Clone, Debug)]
 pub struct Show {
     pub name: String,
     pub n: usize,
+    /// Rate at which validation and exports sample the show.
     pub rate: f64,
-    pub frames: usize,
-    pub pos: Vec<f32>,
-    pub col: Vec<u8>,
+    pub source: Arc<Source>,
     pub segments: Vec<Segment>,
     pub notes: Vec<String>,
     pub limits: Limits,
@@ -36,62 +38,77 @@ pub struct Show {
 
 impl Show {
     pub fn duration(&self) -> f64 {
-        self.frames.saturating_sub(1) as f64 / self.rate
-    }
-    pub fn frame_pos(&self, f: usize, i: usize) -> V3 {
-        let k = (f * self.n + i) * 3;
-        [self.pos[k] as f64, self.pos[k + 1] as f64, self.pos[k + 2] as f64]
-    }
-    fn frame_col(&self, f: usize, i: usize) -> Rgb {
-        let k = (f * self.n + i) * 3;
-        [self.col[k] as f64, self.col[k + 1] as f64, self.col[k + 2] as f64]
-    }
-    fn at(&self, t: f64) -> (usize, usize, f64) {
-        let x = (t * self.rate).clamp(0.0, (self.frames - 1) as f64);
-        let f = x.floor() as usize;
-        (f, (f + 1).min(self.frames - 1), x.fract())
+        self.source.duration()
     }
     pub fn sample(&self, t: f64, i: usize) -> V3 {
-        let (a, b, s) = self.at(t);
-        lerp3(&self.frame_pos(a, i), &self.frame_pos(b, i), s)
+        self.source.pos(t, i)
     }
     pub fn velocity(&self, t: f64, i: usize) -> V3 {
-        let h = 1.0 / self.rate;
-        if t <= 0.0 || t >= self.duration() {
-            return [0.0; 3];
-        }
-        let (a, b) = (self.sample(t - h / 2.0, i), self.sample(t + h / 2.0, i));
-        std::array::from_fn(|k| (b[k] - a[k]) / h)
+        self.source.velocity(t, i)
     }
     pub fn color(&self, t: f64, i: usize) -> [u8; 3] {
-        let (a, b, s) = self.at(t);
-        mix(self.frame_col(a, i), self.frame_col(b, i), s).map(|v| v.round() as u8)
+        self.source.color(t, i)
     }
     pub fn home(&self, i: usize) -> V3 {
-        self.frame_pos(0, i)
+        self.source.pos(0.0, i)
+    }
+    /// Number of samples at `rate` covering the whole show.
+    pub fn frames(&self) -> usize {
+        (self.duration() * self.rate).ceil() as usize + 1
     }
     pub fn segment_at(&self, t: f64) -> Option<&Segment> {
         self.segments.iter().find(|s| t < s.end).or(self.segments.last())
     }
+    /// Times where the motion law changes; onboard keyframes are pinned here.
+    pub fn breaks(&self) -> Vec<f64> {
+        self.segments.iter().flat_map(|s| [s.start, s.end]).collect()
+    }
 }
 
-/// Waktu tersingkat agar lintasan `path(drone, u)` dengan `u` 0..1 tidak
-/// melewati batas kecepatan dan percepatan.
+pub fn core_motion(m: &Motion) -> CoreMotion {
+    let kind = match m.kind {
+        MotionKind::Still => CoreKind::Still,
+        MotionKind::Spin => CoreKind::Spin,
+        MotionKind::Wave => CoreKind::Wave,
+        MotionKind::Breathe => CoreKind::Breathe,
+        MotionKind::Drift => CoreKind::Drift,
+    };
+    CoreMotion { kind, amount: m.amount, cycles: m.cycles }
+}
+
+pub fn painter(l: &Light) -> Painter {
+    let kind = match l.kind {
+        LightKind::Solid => CoreLight::Solid,
+        LightKind::Vertical => CoreLight::Vertical,
+        LightKind::Horizontal => CoreLight::Horizontal,
+        LightKind::Radial => CoreLight::Radial,
+        LightKind::Rainbow => CoreLight::Rainbow,
+        LightKind::Twinkle => CoreLight::Twinkle,
+        LightKind::Pulse => CoreLight::Pulse,
+        LightKind::Chase => CoreLight::Chase,
+        LightKind::Image => CoreLight::Image,
+    };
+    Painter { kind, a: parse_color(&l.a), b: parse_color(&l.b), speed: l.speed }
+}
+
+/// Shortest time in which `path(drone, u)`, `u` in 0..1, stays within the
+/// speed and acceleration limits.
 pub fn min_time(n: usize, l: &Limits, path: impl Fn(usize, f64) -> V3 + Sync) -> f64 {
-    const K: usize = 160;
-    let h = 1.0 / K as f64;
+    // Fewer probes per drone for huge fleets; the validator still checks
+    // the result at full rate afterwards.
+    let k: usize = if n > 5000 { 64 } else { 160 };
+    let h = 1.0 / k as f64;
     let t = (0..n)
         .into_par_iter()
         .map(|i| {
-            let p: Vec<V3> = (0..=K).map(|k| path(i, k as f64 * h)).collect();
+            let p: Vec<V3> = (0..=k).map(|j| path(i, j as f64 * h)).collect();
             let mut t = 0.0f64;
-            for k in 0..K {
-                let v: V3 = std::array::from_fn(|a| (p[k + 1][a] - p[k][a]) / h);
+            for j in 0..k {
+                let v: V3 = std::array::from_fn(|a| (p[j + 1][a] - p[j][a]) / h);
                 t = t.max(v[0].hypot(v[1]) / l.max_speed_xy);
                 t = t.max(if v[2] > 0.0 { v[2] / l.max_speed_up } else { -v[2] / l.max_speed_down });
-                if k > 0 {
-                    let a2: f64 =
-                        (0..3).map(|a| ((p[k + 1][a] - 2.0 * p[k][a] + p[k - 1][a]) / (h * h)).powi(2)).sum();
+                if j > 0 {
+                    let a2: f64 = (0..3).map(|a| ((p[j + 1][a] - 2.0 * p[j][a] + p[j - 1][a]) / (h * h)).powi(2)).sum();
                     t = t.max((a2.sqrt() / l.max_acceleration).sqrt());
                 }
             }
@@ -101,7 +118,7 @@ pub fn min_time(n: usize, l: &Limits, path: impl Fn(usize, f64) -> V3 + Sync) ->
     (t * 1.04).max(1.0)
 }
 
-/// Memilih profil gerak yang paling singkat untuk lintasan `path(s)`.
+/// Picks the quickest cruise profile for `make(r)`.
 pub fn quickest<F: Fn(usize, f64) -> V3 + Sync>(n: usize, l: &Limits, make: impl Fn(f64) -> F) -> (f64, f64) {
     [0.5, 0.35, 0.22, 0.12]
         .map(|r| (min_time(n, l, make(r)), r))
@@ -110,17 +127,17 @@ pub fn quickest<F: Fn(usize, f64) -> V3 + Sync>(n: usize, l: &Limits, make: impl
         .unwrap()
 }
 
-/// Mengecilkan gelombang yang akan merapatkan drone melewati batas.
-fn tame(s: &Scene, f: &Formation, l: &Limits, notes: &mut Vec<String>) -> Motion {
-    let mut m = s.motion.clone();
-    if m.kind != MotionKind::Wave {
+/// Shrinks a wave that would bring drones closer than allowed.
+fn tame(s: &Scene, f: &Formation, l: &Limits, notes: &mut Vec<String>) -> CoreMotion {
+    let mut m = core_motion(&s.motion);
+    if m.kind != CoreKind::Wave {
         return m;
     }
     let want = l.min_distance * 1.02;
     let ok = |amount: f64| {
-        let m = Motion { amount, ..m.clone() };
+        let m = CoreMotion { amount, ..m };
         (0..=40).into_par_iter().all(|k| {
-            let pts: Vec<V3> = (0..f.points.len()).map(|i| moved(&m, f, i, k as f64 / 40.0)).collect();
+            let pts: Vec<V3> = f.points.iter().map(|p| m.apply(*p, &f.center, f.size, k as f64 / 40.0)).collect();
             closest_pair(&pts).is_none_or(|c| c.0 >= want)
         })
     };
@@ -136,57 +153,8 @@ fn tame(s: &Scene, f: &Formation, l: &Limits, notes: &mut Vec<String>) -> Motion
     m
 }
 
-fn moved(m: &Motion, f: &Formation, i: usize, u: f64) -> V3 {
-    let p = f.points[i];
-    let cycles = m.cycles.round().max(1.0);
-    match m.kind {
-        MotionKind::Still => p,
-        MotionKind::Spin => {
-            let q = rotate_z(&[p[0] - f.center[0], p[1] - f.center[1], 0.0], TAU * m.amount * ease(u));
-            [q[0] + f.center[0], q[1] + f.center[1], p[2]]
-        }
-        MotionKind::Wave => {
-            let env = (PI * u).sin().powi(2);
-            let phase = (p[0] - f.center[0]) / f.size.max(1.0) * 1.5 * TAU - TAU * cycles * u;
-            [p[0], p[1], p[2] + m.amount * env * phase.sin()]
-        }
-        MotionKind::Breathe => {
-            let k = 1.0 + m.amount.abs() / 100.0 * (PI * cycles * u).sin().powi(2);
-            std::array::from_fn(|a| f.center[a] + (p[a] - f.center[a]) * k)
-        }
-        MotionKind::Drift => {
-            let a = TAU * cycles * ease(u);
-            [p[0] + m.amount * a.sin(), p[1], p[2] + m.amount.abs() * 0.5 * (1.0 - a.cos())]
-        }
-    }
-}
-
-struct Stage<'a> {
-    formation: &'a Formation,
-    motion: &'a Motion,
-    painter: Painter,
-    /// Titik formasi milik setiap drone.
-    slot: Vec<usize>,
-}
-
-impl Stage<'_> {
-    fn pos(&self, d: usize, u: f64) -> V3 {
-        moved(self.motion, self.formation, self.slot[d], u)
-    }
-    fn color(&self, d: usize, t: f64) -> Rgb {
-        let i = self.slot[d];
-        self.painter.at(i, &self.formation.norm[i], self.formation.colors.as_ref().map(|c| c[i]), t)
-    }
-}
-
-type PosFn<'a> = Box<dyn Fn(usize, f64) -> V3 + Sync + 'a>;
-type ColFn<'a> = Box<dyn Fn(usize, f64, f64) -> Rgb + Sync + 'a>;
-
-struct Piece<'a> {
-    seg: Segment,
-    pos: PosFn<'a>,
-    /// (drone, kemajuan 0..1, waktu absolut)
-    col: ColFn<'a>,
+fn f32x3(v: &V3) -> [f32; 3] {
+    v.map(|x| x as f32)
 }
 
 pub fn bake(p: &Project) -> Show {
@@ -196,7 +164,7 @@ pub fn bake(p: &Project) -> Show {
     let pads = p.pads();
     let air: Vec<V3> = pads.iter().map(|q| [q[0], q[1], p.pad.takeoff_altitude]).collect();
 
-    let built: Vec<(Formation, Motion, Vec<String>)> = p
+    let built: Vec<(Formation, CoreMotion, Vec<String>)> = p
         .scenes
         .par_iter()
         .map(|s| {
@@ -215,31 +183,57 @@ pub fn bake(p: &Project) -> Show {
             }
         }
     }
-    let forms: Vec<&Formation> = built.iter().map(|b| &b.0).collect();
 
-    // Pemasangan antar formasi tidak saling bergantung, jadi bisa paralel.
-    // Elemen terakhir: pulang ke landasan.
-    let maps: Vec<Vec<usize>> = (0..=forms.len())
+    // Formation-to-formation assignments are independent, so run them in
+    // parallel. The last one goes back above the pads.
+    let checked: Vec<(Vec<usize>, bool)> = (0..=built.len())
         .into_par_iter()
         .map(|k| {
             let from: Vec<V3> = if k == 0 {
                 air.clone()
             } else {
-                (0..n).map(|i| moved(&built[k - 1].1, forms[k - 1], i, 1.0)).collect()
+                let (f, m, _) = &built[k - 1];
+                f.points.iter().map(|q| m.apply(*q, &f.center, f.size, 1.0)).collect()
             };
-            if k < forms.len() { assign(&from, &forms[k].points) } else { assign(&from, &air) }
+            if k < built.len() { assign_checked(&from, &built[k].0.points) } else { assign_checked(&from, &air) }
         })
         .collect();
+    for (k, (_, done)) in checked.iter().enumerate() {
+        if !done {
+            let to = p.scenes.get(k).map_or("landasan".to_string(), |s| format!("\"{}\"", s.name));
+            notes.push(format!("Pemasangan drone menuju {to} belum bebas silang; lihat temuan jarak di Keselamatan"));
+        }
+    }
+    let maps: Vec<Vec<usize>> = checked.into_iter().map(|c| c.0).collect();
 
     let mut slots: Vec<usize> = (0..n).collect();
     let mut stages = vec![];
     for (k, s) in p.scenes.iter().enumerate() {
         slots = slots.iter().map(|&i| maps[k][i]).collect();
-        stages.push(Stage { formation: forms[k], motion: &built[k].1, painter: Painter::new(&s.light), slot: slots.clone() });
+        let (f, m, _) = &built[k];
+        stages.push(Stage {
+            center: f.center,
+            size: f.size,
+            motion: *m,
+            painter: painter(&s.light),
+            points: f.points.iter().map(f32x3).collect(),
+            norm: f.norm.iter().map(f32x3).collect(),
+            colors: f.colors.as_ref().map(|c| c.iter().map(|c| c.map(|v| v.clamp(0.0, 255.0).round() as u8)).collect()),
+            slot: slots.iter().map(|&i| i as u32).collect(),
+        });
     }
-    let land: Vec<usize> = slots.iter().map(|&i| maps[forms.len()][i]).collect();
+    let land: Vec<u32> = if stages.is_empty() { (0..n as u32).collect() } else { slots.iter().map(|&i| maps[built.len()][i] as u32).collect() };
+    drop(built);
 
-    const WARM: Rgb = [255.0, 214.0, 150.0];
+    let mut plan = Plan {
+        n,
+        pads: pads.iter().map(f32x3).collect(),
+        air: air.iter().map(f32x3).collect(),
+        land,
+        stages,
+        pieces: vec![],
+    };
+
     let snap = |t: f64| {
         let beats = match p.beat.snap {
             _ if p.beat.bpm <= 0.0 => return t,
@@ -250,151 +244,88 @@ pub fn bake(p: &Project) -> Show {
         let step = 60.0 / p.beat.bpm * beats;
         p.beat.offset + ((t - p.beat.offset) / step - 1e-6).ceil() * step
     };
-
-    let mut pieces: Vec<Piece> = vec![];
+    let piece = |kind, scene: usize| Piece { kind, start: 0.0, end: 0.0, r: 0.5, scene: scene as u16, swirl: 0.0, dark: false };
+    // Duration and ramp of the quickest safe version of `c`.
+    let fastest = |plan: &Plan, c: Piece, l: &Limits| {
+        quickest(n, l, |r| {
+            let c = Piece { r, ..c };
+            move |d: usize, u: f64| plan.piece_pos(&c, d, u)
+        })
+    };
+    let mut segments = vec![];
     let mut t = 0.0;
-    let (pads, air, stages) = (&pads, &air, &stages);
 
-    let rise = move |r: f64| move |d: usize, u: f64| lerp3(&pads[d], &air[d], cruise(r, u));
-    let (dur, r) = quickest(n, l, rise);
-    let end = t + dur;
-    pieces.push(Piece {
-        seg: Segment { kind: "takeoff", name: "Lepas landas".into(), start: t, end, scene: None },
-        pos: Box::new(rise(r)),
-        col: Box::new(move |_, u, _| mix([0.0; 3], WARM, ease((u - 0.2) / 0.5))),
-    });
-    t = end;
+    let c = piece(PieceKind::Takeoff, 0);
+    let (dur, r) = fastest(&plan, c, l);
+    plan.pieces.push(Piece { r, start: t, end: t + dur, ..c });
+    segments.push(Segment { kind: "takeoff", name: "Lepas landas".into(), start: t, end: t + dur, scene: None });
+    t += dur;
 
     for (k, s) in p.scenes.iter().enumerate() {
-        let st = &stages[k];
-        let swirl = s.swirl.round() * TAU;
-        let travel = move |r: f64| move |d: usize, u: f64| {
-            let from = if k == 0 { air[d] } else { stages[k - 1].pos(d, 1.0) };
-            let e = cruise(r, u);
-            let q = lerp3(&from, &st.pos(d, 0.0), e);
-            if swirl == 0.0 {
-                return q;
-            }
-            // Rotasi bersama mengelilingi poros yang ikut berpindah: gerak kaku,
-            // jadi jarak antar drone tidak berubah.
-            let c0 = if k == 0 { [0.0; 3] } else { stages[k - 1].formation.center };
-            let c = lerp3(&c0, &st.formation.center, e);
-            let w = rotate_z(&[q[0] - c[0], q[1] - c[1], 0.0], swirl * e);
-            [w[0] + c[0], w[1] + c[1], q[2]]
-        };
-        let (need, r) = quickest(n, l, travel);
+        let c = Piece { swirl: s.swirl.round(), dark: s.blackout, ..piece(PieceKind::Travel, k) };
+        let (need, r) = fastest(&plan, c, l);
         let mut dur = s.transition.unwrap_or(need);
         if dur < need {
-            notes.push(format!(
-                "Babak \"{}\": transisi {dur:.1} dtk terlalu cepat, diperpanjang menjadi {need:.1} dtk",
-                s.name
-            ));
+            notes.push(format!("Babak \"{}\": transisi {dur:.1} dtk terlalu cepat, diperpanjang menjadi {need:.1} dtk", s.name));
             dur = need;
         }
         let end = snap(t + dur);
-        let dark = s.blackout;
-        pieces.push(Piece {
-            seg: Segment { kind: "transition", name: format!("Menuju {}", s.name), start: t, end, scene: Some(k) },
-            pos: Box::new(travel(r)),
-            col: Box::new(move |d, u, t| {
-                let a = if k == 0 { WARM } else { stages[k - 1].color(d, t) };
-                let b = st.color(d, t);
-                if dark {
-                    let off = [0.0; 3];
-                    if u < 0.5 { mix(a, off, ease(u / 0.15)) } else { mix(off, b, ease((u - 0.85) / 0.15)) }
-                } else {
-                    mix(a, b, ease(u))
-                }
-            }),
-        });
+        plan.pieces.push(Piece { r, start: t, end, ..c });
+        segments.push(Segment { kind: "transition", name: format!("Menuju {}", s.name), start: t, end, scene: Some(k) });
         t = end;
 
-        let dance = move |d: usize, u: f64| st.pos(d, u);
+        let c = piece(PieceKind::Hold, k);
         let mut dur = s.hold;
         if s.motion.kind != MotionKind::Still {
-            let need = min_time(n, l, dance);
+            let need = min_time(n, l, |d, u| plan.piece_pos(&c, d, u));
             if dur < need - 0.1 {
-                notes.push(format!(
-                    "Babak \"{}\": durasi {dur:.1} dtk diperpanjang menjadi {need:.1} dtk agar gerakannya aman",
-                    s.name
-                ));
+                notes.push(format!("Babak \"{}\": durasi {dur:.1} dtk diperpanjang menjadi {need:.1} dtk agar gerakannya aman", s.name));
             }
             dur = dur.max(need);
         }
         if dur > 0.0 {
             let end = snap(t + dur);
-            pieces.push(Piece {
-                seg: Segment { kind: "hold", name: s.name.clone(), start: t, end, scene: Some(k) },
-                pos: Box::new(dance),
-                col: Box::new(move |d, _, t| st.color(d, t)),
-            });
+            plan.pieces.push(Piece { start: t, end, ..c });
+            segments.push(Segment { kind: "hold", name: s.name.clone(), start: t, end, scene: Some(k) });
             t = end;
         }
     }
 
-    let land = &land;
-    if let Some(last) = stages.last() {
-        let back = move |r: f64| move |d: usize, u: f64| lerp3(&last.pos(d, 1.0), &air[land[d]], cruise(r, u));
-        let (dur, r) = quickest(n, l, back);
-        let end = t + dur;
-        pieces.push(Piece {
-            seg: Segment { kind: "return", name: "Pulang".into(), start: t, end, scene: None },
-            pos: Box::new(back(r)),
-            col: Box::new(move |d, u, t| mix(last.color(d, t), WARM, ease(u))),
-        });
-        t = end;
+    if plan.stages.is_empty() {
+        plan.pieces.push(Piece { start: t, end: t + 5.0, ..piece(PieceKind::Hover, 0) });
+        segments.push(Segment { kind: "hold", name: "Melayang".into(), start: t, end: t + 5.0, scene: None });
+        t += 5.0;
     } else {
-        let end = t + 5.0;
-        pieces.push(Piece {
-            seg: Segment { kind: "hold", name: "Melayang".into(), start: t, end, scene: None },
-            pos: Box::new(move |d, _| air[d]),
-            col: Box::new(|_, _, _| WARM),
-        });
-        t = end;
+        let c = piece(PieceKind::Return, 0);
+        let (dur, r) = fastest(&plan, c, l);
+        plan.pieces.push(Piece { r, start: t, end: t + dur, ..c });
+        segments.push(Segment { kind: "return", name: "Pulang".into(), start: t, end: t + dur, scene: None });
+        t += dur;
     }
     let gentle = Limits { max_speed_down: l.max_speed_down.min(1.8), ..l.clone() };
-    let down = move |r: f64| move |d: usize, u: f64| lerp3(&air[land[d]], &pads[land[d]], cruise(r, u));
-    let (dur, r) = quickest(n, &gentle, down);
-    let end = t + dur;
-    pieces.push(Piece {
-        seg: Segment { kind: "landing", name: "Mendarat".into(), start: t, end, scene: None },
-        pos: Box::new(down(r)),
-        col: Box::new(|_, u, _| mix(WARM, [0.0; 3], ease((u - 0.7) / 0.3))),
-    });
-
-    // Armada besar dicuplik lebih jarang agar memori tetap wajar; galat
-    // interpolasi linear pada 5 Hz dan 4 m/dtk² hanya 2 cm.
-    let rate = if n <= 500 { 10.0 } else { 5.0 };
-    let frames = (end * rate).ceil() as usize + 1;
-    let mut pos = vec![0f32; frames * n * 3];
-    let mut col = vec![0u8; frames * n * 3];
-    pos.par_chunks_mut(n * 3).zip(col.par_chunks_mut(n * 3)).enumerate().for_each(|(f, (fp, fc))| {
-        let t = f as f64 / rate;
-        let pc = pieces.iter().find(|p| t < p.seg.end).unwrap_or(&pieces[pieces.len() - 1]);
-        let u = ((t - pc.seg.start) / (pc.seg.end - pc.seg.start)).clamp(0.0, 1.0);
-        for d in 0..n {
-            let (q, c) = ((pc.pos)(d, u), (pc.col)(d, u, t));
-            for k in 0..3 {
-                fp[d * 3 + k] = q[k] as f32;
-                fc[d * 3 + k] = c[k].clamp(0.0, 255.0).round() as u8;
-            }
-        }
-    });
+    let c = piece(PieceKind::Landing, 0);
+    let (dur, r) = fastest(&plan, c, &gentle);
+    plan.pieces.push(Piece { r, start: t, end: t + dur, ..c });
+    segments.push(Segment { kind: "landing", name: "Mendarat".into(), start: t, end: t + dur, scene: None });
 
     Show {
         name: p.name.clone(),
         n,
-        rate,
-        frames,
-        pos,
-        col,
-        segments: pieces.iter().map(|p| p.seg.clone()).collect(),
+        rate: 10.0,
+        source: Arc::new(Source::Plan(plan)),
+        segments,
         notes,
         limits: l.clone(),
         venue: p.venue.clone(),
         music: p.music.clone(),
     }
 }
+
+/// Straight-line cruise used by the operator's return-home planner.
+pub fn straight(from: &V3, to: &V3, r: f64, u: f64) -> V3 {
+    lerp3(from, to, cruise(r, u))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -412,7 +343,7 @@ mod tests {
             let bad: Vec<_> = r.issues.iter().filter(|i| i.severity == "error").collect();
             assert!(bad.is_empty(), "n={n}: {bad:#?}");
             for i in 0..n {
-                let (a, b) = (show.frame_pos(0, i), show.frame_pos(show.frames - 1, i));
+                let (a, b) = (show.sample(0.0, i), show.sample(show.duration(), i));
                 assert!(a[2].abs() < 1e-3 && b[2].abs() < 1e-3);
             }
         }

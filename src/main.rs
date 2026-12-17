@@ -1,27 +1,33 @@
-use kawanan::server::{App, serve, start_engine};
+use drone_studio::server::{App, serve, start_engine};
 use std::{net::SocketAddr, path::PathBuf};
 
-const HELP: &str = "Kawanan: studio, operator, dan viewer pertunjukan drone
+const HELP: &str = "Drone Studio: studio, operator, dan viewer pertunjukan drone
 
-  kawanan [opsi]
+  drone-studio [opsi]
+  drone-studio mcp [--port <nomor>]   jembatan MCP stdio ke aplikasi yang sedang berjalan
 
   --headless       tanpa jendela; buka alamat yang dicetak di peramban
   --lan            izinkan perangkat lain di jaringan menonton (tidak bisa memerintah)
   --port <nomor>   port server (bawaan 7788, atau port kosong bila terpakai)
-  --data <folder>  tempat menyimpan proyek dan musik";
+  --data <folder>  tempat menyimpan proyek dan musik
+
+AI di dalam aplikasi memakai ANTHROPIC_API_KEY dari lingkungan.
+Klien MCP HTTP: http://127.0.0.1:<port>/mcp";
 
 struct Args {
     headless: bool,
+    mcp: bool,
     lan: bool,
     port: Option<u16>,
     data: Option<PathBuf>,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { headless: cfg!(not(feature = "desktop")), lan: false, port: None, data: None };
+    let mut a = Args { headless: cfg!(not(feature = "desktop")), mcp: false, lan: false, port: None, data: None };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
+            "mcp" => a.mcp = true,
             "--headless" => a.headless = true,
             "--lan" => a.lan = true,
             "--port" => a.port = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--port perlu nomor port")?),
@@ -50,7 +56,10 @@ fn main() -> anyhow::Result<()> {
         eprintln!("{e}");
         std::process::exit(2)
     });
-    let dir = a.data.clone().unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| ".".into()).join("Kawanan"));
+    if a.mcp {
+        return drone_studio::ai::mcp::bridge(a.port.unwrap_or(7788));
+    }
+    let dir = a.data.clone().unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| ".".into()).join("Drone Studio"));
     let app = App::new(dir)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let ip = if a.lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
@@ -62,7 +71,7 @@ fn main() -> anyhow::Result<()> {
         }
     })?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    println!("Kawanan berjalan di {url}");
+    println!("Drone Studio berjalan di {url}");
     if a.lan {
         match lan_ip() {
             Some(ip) => println!("Penonton di jaringan yang sama: http://{ip}:{}", listener.local_addr()?.port()),
@@ -80,6 +89,6 @@ fn main() -> anyhow::Result<()> {
     }
     rt.spawn(serve(app.clone(), listener));
     #[cfg(feature = "desktop")]
-    kawanan::window::open(&url, move || app.busy())?;
+    drone_studio::window::open(&url, move || app.busy())?;
     Ok(())
 }

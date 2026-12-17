@@ -13,7 +13,7 @@ function Score({ show }: { show: ShowData }) {
   useEffect(() => {
     const cv = ref.current;
     if (!cv) return;
-    const { n, frames } = show.info;
+    const { n, frames, duration } = show.info;
     const w = Math.min(1400, frames);
     const h = Math.min(ROWS, n);
     cv.width = w;
@@ -22,13 +22,13 @@ function Score({ show }: { show: ShowData }) {
     if (!g) return;
     const im = g.createImageData(w, h);
     for (let x = 0; x < w; x++) {
-      const f = Math.min(frames - 1, Math.floor(((x + 0.5) / w) * frames));
+      const t = ((x + 0.5) / w) * duration;
       for (let y = 0; y < h; y++) {
-        const k = (f * n + Math.floor(((y + 0.5) / h) * n)) * 3;
+        const c = show.eval.color(t, Math.floor(((y + 0.5) / h) * n));
         const o = (y * w + x) * 4;
-        im.data[o] = show.col[k];
-        im.data[o + 1] = show.col[k + 1];
-        im.data[o + 2] = show.col[k + 2];
+        im.data[o] = c[0];
+        im.data[o + 1] = c[1];
+        im.data[o + 2] = c[2];
         im.data[o + 3] = 255;
       }
     }

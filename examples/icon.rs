@@ -1,4 +1,4 @@
-//! Menggambar ikon aplikasi: kawanan drone berbentuk burung di langit senja.
+//! Menggambar ikon Drone Studio: sekelompok drone berbentuk burung di langit senja.
 //! `cargo run --example icon -- keluaran.png`
 
 fn main() {

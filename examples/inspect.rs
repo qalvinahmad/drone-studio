@@ -1,5 +1,5 @@
 //! Ringkasan pertunjukan contoh: `cargo run --example inspect -- 150`
-use kawanan::{choreo::{bake::bake, shapes, validate::validate}, demo};
+use drone_studio::{choreo::{bake::bake, shapes, validate::validate}, demo};
 
 fn main() {
     let mut p = demo::project();
@@ -14,7 +14,7 @@ fn main() {
     let show = bake(&p);
     let baked = t.elapsed();
     let r = validate(&show);
-    println!("kompilasi {baked:.2?}, total {:.2?}, {} bingkai", t.elapsed(), show.frames);
+    println!("kompilasi {baked:.2?}, total {:.2?}, {:.0} s", t.elapsed(), show.duration());
     for s in &show.segments {
         println!("{:>7.1} - {:>7.1}  {:<10} {}", s.start, s.end, s.kind, s.name);
     }

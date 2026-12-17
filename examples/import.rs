@@ -1,5 +1,5 @@
 //! Memeriksa berkas .skyc: `cargo run --example import -- berkas.skyc`
-use kawanan::{choreo::validate::validate, export};
+use drone_studio::{choreo::validate::validate, export};
 
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).ok_or_else(|| anyhow::anyhow!("beri nama berkas .skyc"))?;

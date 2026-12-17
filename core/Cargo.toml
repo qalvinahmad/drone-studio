@@ -1,0 +1,11 @@
+[package]
+name = "show-core"
+version = "0.1.0"
+edition = "2024"
+description = "Trajectory and light evaluation shared by the Drone Studio engine, simulator, onboard files and the WebAssembly viewer"
+license = "Apache-2.0"
+publish = false
+
+# No dependencies on purpose: this crate is compiled natively and to wasm32,
+# and every consumer must evaluate a show with exactly the same code.
+[dependencies]

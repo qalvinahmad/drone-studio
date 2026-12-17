@@ -6,6 +6,7 @@ import { Timeline } from '../components/Timeline';
 import { Seg } from '../components/ui';
 import { clock } from '../player';
 import { useApp } from '../store';
+import { STATIC } from '../api';
 
 const NONE = new Set<number>();
 
@@ -13,7 +14,7 @@ export function Viewer() {
   const { show, live, operator } = useApp();
   const [view, setView] = useState<View>('audience');
   const [side, setSide] = useState(false);
-  const [source, setSource] = useState<'design' | 'live'>(operator ? 'design' : 'live');
+  const [source, setSource] = useState<'design' | 'live'>(operator || STATIC ? 'design' : 'live');
   const n = live?.units.length ?? 0;
   const feed = useMemo(
     () => (source === 'live' ? (n ? liveFeed(n, false, NONE) : null) : show ? showFeed(show, false) : null),
@@ -29,7 +30,7 @@ export function Viewer() {
         />
         <div className="overlay top">
           <Seg label="Sudut pandang" value={view} onChange={setView} options={[['audience', 'Penonton'], ['angle', 'Miring'], ['side', 'Samping'], ['top', 'Atas']]} />
-          <Seg label="Sumber" value={source} onChange={setSource} options={[['design', 'Rancangan'], ['live', 'Langsung']]} />
+          {!STATIC && <Seg label="Sumber" value={source} onChange={setSource} options={[['design', 'Rancangan'], ['live', 'Langsung']]} />}
           <button className="icon solid" aria-label="Layar penuh" title="Layar penuh" onClick={() => void document.querySelector('.viewer main')?.requestFullscreen?.().catch(() => undefined)}><Maximize size={16} /></button>
           {info && source === 'design' && <button className="icon solid" aria-label="Validasi" title="Validasi" aria-pressed={side} onClick={() => setSide(!side)}><PanelRight size={16} /></button>}
         </div>

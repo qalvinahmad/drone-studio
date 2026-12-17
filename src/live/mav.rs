@@ -193,3 +193,14 @@ pub fn mode_name(pilot: Pilot, custom: u32) -> (String, bool) {
         (name.into(), custom == 4)
     }
 }
+
+pub fn param_set(sys: u8, name: &str, value: f32) -> Msg {
+    Msg::PARAM_SET(PARAM_SET_DATA {
+        param_value: value, target_system: sys, target_component: 1, param_id: name.into(),
+        param_type: MavParamType::MAV_PARAM_TYPE_REAL32,
+    })
+}
+
+pub fn ftp(sys: u8, payload: [u8; super::ftp::PAYLOAD]) -> Msg {
+    Msg::FILE_TRANSFER_PROTOCOL(FILE_TRANSFER_PROTOCOL_DATA { target_network: 0, target_system: sys, target_component: 1, payload })
+}

@@ -1,6 +1,6 @@
 import { CircleAlert, ShieldCheck, ShieldX, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { connect } from './api';
+import { STATIC, connect } from './api';
 import { player } from './player';
 import { boot, dismiss, flush, liveFrame, redo, toast, undo, useApp, type Tab } from './store';
 import { Operator } from './views/Operator';
@@ -35,10 +35,10 @@ export function App() {
     };
     const refuse = () => toast('Armada masih aktif. Daratkan semua drone sebelum menutup aplikasi.', true);
     window.addEventListener('keydown', key);
-    window.addEventListener('kawanan-tutup-ditolak', refuse);
+    window.addEventListener('ds-close-refused', refuse);
     return () => {
       window.removeEventListener('keydown', key);
-      window.removeEventListener('kawanan-tutup-ditolak', refuse);
+      window.removeEventListener('ds-close-refused', refuse);
     };
   }, []);
   const go = (t: Tab) => {
@@ -52,7 +52,7 @@ export function App() {
   return (
     <div className="app">
       <header className="bar">
-        <span className="brand">Kawanan</span>
+        <span className="brand">Drone Studio</span>
         {operator && (
           <nav>
             {TABS.map(([t, label]) => (
@@ -62,6 +62,7 @@ export function App() {
             ))}
           </nav>
         )}
+        {STATIC && <span className="demo" title="Pertunjukan contoh. Merancang, AI, dan Operator ada di aplikasi desktop.">Demo hanya-baca</span>}
         <span className="spacer" />
         {show && <span className="title">{project?.name ?? show.info.name}<small>{show.info.n} drone</small></span>}
         {show && (

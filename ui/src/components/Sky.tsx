@@ -3,6 +3,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { liveFrame } from '../store';
+import { frameDrawn } from '../fps';
 import { player } from '../player';
 import type { ShowData } from '../types';
 
@@ -15,20 +16,13 @@ interface Feed {
 }
 
 export function showFeed(d: ShowData, marks: boolean): Feed {
-  const { n, rate, frames, report } = d.info;
+  const { n, report } = d.info;
   return {
     n,
     read(pos, col, mark) {
-      const x = Math.max(0, Math.min(frames - 1, player.t * rate));
-      const a = Math.floor(x);
-      const b = Math.min(a + 1, frames - 1);
-      const s = x - a;
-      const ka = a * n * 3;
-      const kb = b * n * 3;
-      for (let i = 0; i < n * 3; i++) {
-        pos[i] = d.pos[ka + i] + (d.pos[kb + i] - d.pos[ka + i]) * s;
-        col[i] = (d.col[ka + i] + (d.col[kb + i] - d.col[ka + i]) * s) / 255;
-      }
+      const now = d.eval.at(player.t);
+      pos.set(now.pos);
+      for (let i = 0; i < n * 3; i++) col[i] = now.col[i] / 255;
       mark.fill(0);
       if (marks) {
         for (const is of report.issues) {
@@ -133,6 +127,7 @@ function Drones({ feed, bodies }: { feed: Feed; bodies: boolean }) {
   );
   useEffect(() => () => mat.dispose(), [mat]);
   useFrame(({ gl }) => {
+    frameDrawn();
     const p = buf.geo.attributes.position as THREE.BufferAttribute;
     const c = buf.geo.attributes.tint as THREE.BufferAttribute;
     const m = buf.geo.attributes.mark as THREE.BufferAttribute;

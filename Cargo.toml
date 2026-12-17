@@ -1,8 +1,8 @@
 [package]
-name = "kawanan"
+name = "drone-studio"
 version = "0.1.0"
 edition = "2024"
-description = "Orkestrasi dan koreografi pertunjukan drone: Studio, Operator, dan Viewer dalam satu aplikasi"
+description = "Drone light show choreography, fleet operation and live viewing in one application"
 publish = false
 
 [features]
@@ -12,6 +12,7 @@ desktop = ["dep:tao", "dep:wry", "dep:muda"]
 
 [dependencies]
 anyhow = "1"
+show-core = { path = "core" }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 dirs = "6"
@@ -22,6 +23,7 @@ rayon = "1"
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "3.5", features = ["json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
 zip = { version = "8", default-features = false, features = ["deflate"] }
 tao = { version = "0.38", optional = true }
@@ -37,3 +39,9 @@ debug = "line-tables-only"
 [profile.release]
 lto = "thin"
 strip = true
+
+[workspace]
+members = [".", "core", "wasm"]
+
+[profile.release.package.show-wasm]
+opt-level = 3

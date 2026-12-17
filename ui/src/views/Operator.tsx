@@ -2,10 +2,13 @@ import {
   Check as Tick, CircleAlert, CircleDashed, Download, Home, LoaderCircle, Pause, PlaneLanding, Play, Radio, RotateCcw, TriangleAlert, Upload,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { AiPill } from '../components/AiPill';
+import { Hud } from '../components/Hud';
 import { Sky, liveFeed, type View } from '../components/Sky';
+import type { Evaluator } from '../engine';
 import { Check, HoldButton, Num, Seg } from '../components/ui';
 import { clock } from '../player';
-import { command, loadLive, useApp } from '../store';
+import { command, liveFrame, loadLive, useApp } from '../store';
 import type { LiveStatus, Stage, Unit } from '../types';
 
 const STATES = ['Belum dimuat', 'Siap', 'Terbang', 'Mendarat', 'Di darat', 'Mati', 'Tautan putus', 'Manual'];
@@ -123,7 +126,7 @@ function Fleet({ live, picked, setPicked }: { live: LiveStatus; picked: Readonly
   const [scroll, setScroll] = useState(0);
   const anchor = useRef<number | null>(null);
   const bad = (u: Unit) => !!u.problem || u.state >= 5 || u.fix < 3 || u.battery < 20 || u.deviation > 4;
-  const rows = live.units.map((u, i) => [u, i] as const).filter(([u]) => only === 'all' || bad(u));
+  const rows = live.units.map((u) => [u, u.i] as const).filter(([u]) => only === 'all' || bad(u));
   const faulty = live.units.filter(bad).length;
   const first = Math.max(0, Math.floor(scroll / ROW) - 4);
   const seen = rows.slice(first, first + 22);
@@ -142,7 +145,8 @@ function Fleet({ live, picked, setPicked }: { live: LiveStatus; picked: Readonly
     <section className="fleet" aria-label="Armada">
       <header>
         <h2>Armada</h2>
-        <Seg label="Saring" value={only} onChange={setOnly} options={[['all', `Semua ${live.units.length}`], ['bad', `Bermasalah ${faulty}`]]} />
+        <Seg label="Saring" value={only} onChange={setOnly} options={[['all', live.partial ? `Perlu perhatian ${live.units.length}` : `Semua ${live.units.length}`], ['bad', `Bermasalah ${faulty}`]]} />
+        {live.partial && <span className="hint">{live.fleet.n.toLocaleString('id-ID')} drone: tabel hanya memuat yang perlu perhatian (maks. 500)</span>}
         <span className="spacer" />
         {picked.size > 0 && <><span>{picked.size} dipilih</span><button className="quiet" onClick={() => setPicked(new Set())}>Kosongkan</button></>}
         <button className="quiet" disabled={!rows.length} onClick={() => setPicked(new Set(rows.map((r) => r[1])))}>Pilih semua</button>
@@ -196,24 +200,27 @@ function useLiveMusic(live: LiveStatus, file: string | null, on: boolean) {
   }, [live, on]);
 }
 
+/** Show time of the latest telemetry frame. */
+const liveTime = () => liveFrame.current?.clock ?? 0;
+
 export function Operator() {
   const { live, show, linked } = useApp();
   const [view, setView] = useState<View>('angle');
   const [paint, setPaint] = useState<'state' | 'light'>('state');
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [sound, setSound] = useState(true);
-  const n = live?.units.length ?? 0;
+  const n = live?.fleet.n ?? 0;
   useEffect(() => setPicked(new Set()), [n, live?.show?.revision]);
   const feed = useMemo(() => (n ? liveFeed(n, paint === 'state', picked) : null), [n, paint, picked]);
   const same = !!live?.show && live.show.revision === show?.info.revision;
   if (!live) return <p className="empty center">Menghubungkan ke mesin kendali…</p>;
-  return <Console {...{ live, linked, feed, view, setView, paint, setPaint, picked, setPicked, sound, setSound, same }} music={same ? show?.info.music?.file ?? null : null} />;
+  return <Console {...{ live, linked, feed, view, setView, paint, setPaint, picked, setPicked, sound, setSound, same }} music={same ? show?.info.music?.file ?? null : null} ev={show?.eval ?? null} />;
 }
 
 function Console(p: {
   live: LiveStatus; linked: boolean; feed: ReturnType<typeof liveFeed> | null; view: View; setView: (v: View) => void;
   paint: 'state' | 'light'; setPaint: (v: 'state' | 'light') => void; picked: Set<number>; setPicked: (s: Set<number>) => void;
-  sound: boolean; setSound: (v: boolean) => void; same: boolean; music: string | null;
+  sound: boolean; setSound: (v: boolean) => void; same: boolean; music: string | null; ev: Evaluator | null;
 }) {
   const { live, picked } = p;
   useLiveMusic(live, p.music, p.sound);
@@ -239,7 +246,9 @@ function Console(p: {
           <Seg label="Sudut pandang" value={p.view} onChange={p.setView} options={[['angle', 'Miring'], ['top', 'Atas'], ['side', 'Samping'], ['audience', 'Penonton']]} />
           <Seg label="Warna drone" value={p.paint} onChange={p.setPaint} options={[['state', 'Status'], ['light', 'Lampu']]} />
         </div>
+        <Hud live={live} drones={live.fleet.n} ev={p.same ? p.ev : null} time={liveTime} segments={s?.segments} />
         {!p.linked && <div className="lost" role="alert"><TriangleAlert size={18} />Tampilan terputus dari mesin kendali. Data di layar sudah lama.</div>}
+        <AiPill />
       </main>
       <aside className="right">
         <div className="clockface" data-phase={live.phase} data-held={live.holding}>
@@ -251,8 +260,8 @@ function Console(p: {
           </p>
           <dl>
             <div data-bad={close}><dt>Jarak terdekat</dt><dd>{live.closest === null ? '–' : `${live.closest.toFixed(1)} m`}</dd></div>
-            <div><dt>Di udara</dt><dd>{live.units.filter((u) => u.alt > 1).length}</dd></div>
-            <div><dt>Baterai terendah</dt><dd>{live.units.length ? `${Math.min(...live.units.map((u) => u.battery))}%` : '–'}</dd></div>
+            <div><dt>Di udara</dt><dd>{live.fleet.air.toLocaleString('id-ID')}</dd></div>
+            <div><dt>Eksekusi</dt><dd>{live.exec === 'onboard' ? 'Onboard' : live.exec === 'stream' ? 'Streaming' : 'Simulasi'}</dd></div>
           </dl>
         </div>
         <Launch live={live} />

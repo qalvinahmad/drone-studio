@@ -4,11 +4,15 @@ import {
 import { useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { Charts, Issues } from '../components/Charts';
+import { AiPill } from '../components/AiPill';
+import { Hud } from '../components/Hud';
 import { Sky, showFeed, type View } from '../components/Sky';
 import { Timeline } from '../components/Timeline';
 import { Check, Color, Dialog, Field, Num, Seg, Select, Text } from '../components/ui';
 import { detectBeat } from '../music';
-import { clock } from '../player';
+import { clock, player } from '../player';
+
+const playerTime = () => player.t;
 import {
   addScene, attempt, deleteProject, edit, editScene, importShow, loadLive, moveScene, newProject, openProject, redo,
   removeScene, selectScene, toast, undo, useApp,
@@ -67,9 +71,9 @@ function SceneList({ project }: { project: Project }) {
           return (
             <li
               key={s.id} data-on={s.id === scene} draggable
-              onDragStart={(e) => e.dataTransfer.setData('text/kawanan', s.id)}
-              onDragOver={(e) => { if (e.dataTransfer.types.includes('text/kawanan')) e.preventDefault(); }}
-              onDrop={(e) => { const id = e.dataTransfer.getData('text/kawanan'); if (id) moveScene(id, i); }}
+              onDragStart={(e) => e.dataTransfer.setData('text/x-scene', s.id)}
+              onDragOver={(e) => { if (e.dataTransfer.types.includes('text/x-scene')) e.preventDefault(); }}
+              onDrop={(e) => { const id = e.dataTransfer.getData('text/x-scene'); if (id) moveScene(id, i); }}
             >
               <button className="pick" aria-pressed={s.id === scene} onClick={() => selectScene(s.id)}>
                 <i style={{ background: s.light.kind === 'rainbow' ? 'conic-gradient(#f55,#fd5,#5f8,#5df,#75f,#f5c,#f55)' : `linear-gradient(135deg, ${s.light.a}, ${['solid', 'image'].includes(s.light.kind) ? s.light.a : s.light.b})` }} />
@@ -311,9 +315,11 @@ export function Studio() {
           radius={show?.info.venue.radius ?? 150} ceiling={show?.info.limits.maxAltitude ?? 120}
           height={show?.info.report.maxAltitude ?? 60} reach={show?.info.report.maxRadius ?? 60}
         />
+        {show && <Hud drones={show.info.n} ev={show.eval} time={playerTime} segments={show.info.segments} />}
         <div className="overlay top">
           <Seg label="Sudut pandang" value={view} onChange={setView} options={[['audience', 'Penonton'], ['angle', 'Miring'], ['side', 'Samping'], ['top', 'Atas']]} />
         </div>
+        <AiPill />
       </main>
       <aside className="right">
         <div className="tabs" role="tablist">

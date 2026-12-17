@@ -2,4 +2,9 @@ target/
 dist/
 ui/node_modules/
 ui/dist/
+ui/dist-demo/
 .DS_Store
+ui/test-results/
+ui/playwright-report/
+docs/images/.video/
+__pycache__/

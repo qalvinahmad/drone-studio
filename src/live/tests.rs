@@ -1,7 +1,7 @@
 use super::*;
 use crate::{choreo::{bake::bake, validate::validate}, demo, model::*};
 use mavlink::{MavHeader, MavlinkReader, MavlinkVersion, dialects::ardupilotmega::*};
-use std::net::UdpSocket;
+use std::{collections::HashMap, net::UdpSocket};
 
 const DT: f64 = 0.02;
 
@@ -160,7 +160,7 @@ fn individual_failures_still_end_the_flight() {
     l.command(Command::Inject { fault: Fault::Spoof, units: vec![3] }).unwrap();
     assert!(l.command(Command::Kill { units: Some(vec![4]), confirm: "".into() }).is_err());
     l.command(Command::Kill { units: Some(vec![4]), confirm: "MATIKAN".into() }).unwrap();
-    assert!(l.command(Command::Backend { kind: BackendKind::Sim, bind: String::new() }).is_err());
+    assert!(l.command(Command::Backend { kind: BackendKind::Sim, bind: String::new(), exec: Exec::Stream }).is_err());
     for _ in 0..(400.0 / DT) as usize {
         l.tick(DT);
         if l.phase == Phase::Finished {
@@ -175,10 +175,14 @@ fn individual_failures_still_end_the_flight() {
 
 // ------------------------------------------------------------- MAVLink tiruan
 
-/// Autopilot tiruan yang meniru syarat penting ArduCopter dan PX4: motor hanya
-/// menyala di mode kendali eksternal, ArduCopter mengabaikan setpoint saat di
-/// darat, PX4 menolak OFFBOARD tanpa aliran setpoint.
-struct Fake {
+/// A FAKE autopilot, not ArduPilot or PX4. It imitates the rules of theirs
+/// that the engine depends on, as read from their sources: motors only arm
+/// in the external-control mode, ArduCopter ignores setpoints on the ground,
+/// PX4 refuses OFFBOARD without a setpoint stream, ArduPilot's MAVFTP server
+/// (`ftp::fake::Server`). Passing these tests says the engine follows those
+/// rules; it says nothing about how the real autopilots fly (that needs SITL
+/// or hardware, which these tests do not use).
+struct FakeAutopilot {
     sock: UdpSocket,
     sys: u8,
     px4: bool,
@@ -193,15 +197,24 @@ struct Fake {
     leds: usize,
     refuse_arm: bool,
     max_gap: f64,
+    ftp: crate::live::ftp::fake::Server,
+    params: HashMap<String, f32>,
+    /// EKF has an absolute position (ArduPilot only).
+    ekf: bool,
+    /// Answers only the pre-4.7 WPNAV_* names.
+    old_names: bool,
+    /// The land detector misses the landing: stays armed on the ground.
+    stays_armed: bool,
 }
 
-impl Fake {
+impl FakeAutopilot {
     fn new(sys: u8, px4: bool, to: std::net::SocketAddr, lat: f64, lon: f64) -> Self {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.connect(("127.0.0.1", to.port())).unwrap();
         sock.set_nonblocking(true).unwrap();
         Self { sock, sys, px4, custom: 0, armed: false, home: (lat, lon), pos: [0.0; 3], goal: None,
-            takeoff: None, last_sp: -9.0, peak: 0.0, leds: 0, refuse_arm: false, max_gap: 0.0 }
+            takeoff: None, last_sp: -9.0, peak: 0.0, leds: 0, refuse_arm: false, max_gap: 0.0,
+            ftp: Default::default(), params: HashMap::new(), ekf: true, old_names: false, stays_armed: false }
     }
     fn external(&self) -> bool {
         if self.px4 { self.custom >> 16 & 255 == 6 } else { self.custom == 4 }
@@ -253,7 +266,32 @@ impl Fake {
                 }
                 MavMessage::PARAM_REQUEST_READ(p) => {
                     assert!(!self.px4);
-                    self.send(MavMessage::PARAM_VALUE(PARAM_VALUE_DATA { param_id: p.param_id, ..PARAM_VALUE_DATA::DEFAULT }));
+                    let name = p.param_id.to_str().unwrap_or("").to_string();
+                    // Stands in for the player: ready once its file is stored.
+                    let value = if name == "SHOW_STATE" {
+                        if self.ftp.files.contains_key(ONBOARD_PATH) { 2.0 } else { -1.0 }
+                    } else {
+                        match self.params.get(&name) {
+                            Some(v) => *v,
+                            // ArduPilot 4.7+ names; older names get no answer, as in real firmware.
+                            None if name.starts_with("WPNAV_") || name.starts_with("PSC_JERK_") => return,
+                            None if (name.starts_with("WP_") || name.ends_with("_JERK")) && self.old_names => return,
+                            None if name.starts_with("WP_") => 10.0,
+                            None if name.ends_with("_JERK") => 30.0,
+                            None => 0.0,
+                        }
+                    };
+                    self.send(MavMessage::PARAM_VALUE(PARAM_VALUE_DATA { param_id: p.param_id, param_value: value, ..PARAM_VALUE_DATA::DEFAULT }));
+                }
+                MavMessage::PARAM_SET(p) => {
+                    self.params.insert(p.param_id.to_str().unwrap_or("").to_string(), p.param_value);
+                }
+                MavMessage::FILE_TRANSFER_PROTOCOL(f) => {
+                    let req = crate::live::ftp::Packet::decode(&f.payload).unwrap();
+                    let reply = self.ftp.handle(&req);
+                    self.send(MavMessage::FILE_TRANSFER_PROTOCOL(FILE_TRANSFER_PROTOCOL_DATA {
+                        target_network: 0, target_system: 255, target_component: 0, payload: reply.encode(),
+                    }));
                 }
                 MavMessage::LED_CONTROL(l) => {
                     assert_eq!(l.custom_len, 3);
@@ -273,7 +311,7 @@ impl Fake {
             }
             self.pos[2] = self.pos[2].max(0.0);
             self.peak = self.peak.max(self.pos[2]);
-            if landing && self.pos[2] < 0.05 { self.armed = false; }
+            if landing && self.pos[2] < 0.05 && !self.stays_armed { self.armed = false; }
         }
         if report {
             let mut base = MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED;
@@ -292,13 +330,24 @@ impl Fake {
                 fix_type: GpsFixType::GPS_FIX_TYPE_RTK_FIXED, satellites_visible: 20, ..GPS_RAW_INT_DATA::DEFAULT
             }));
             self.send(MavMessage::SYS_STATUS(SYS_STATUS_DATA { battery_remaining: 97, ..SYS_STATUS_DATA::DEFAULT }));
+            if !self.px4 {
+                // ArduPilot reports its EKF; GUIDED arming needs an absolute position.
+                self.send(MavMessage::EKF_STATUS_REPORT(EKF_STATUS_REPORT_DATA {
+                    flags: if self.ekf {
+                        EkfStatusFlags::EKF_ATTITUDE | EkfStatusFlags::EKF_POS_HORIZ_ABS | EkfStatusFlags::EKF_POS_VERT_ABS
+                    } else {
+                        EkfStatusFlags::EKF_ATTITUDE | EkfStatusFlags::EKF_CONST_POS_MODE
+                    },
+                    ..EKF_STATUS_REPORT_DATA::DEFAULT
+                }));
+            }
         }
     }
 }
 
 struct Field {
     live: Live,
-    fleet: Vec<Fake>,
+    fleet: Vec<FakeAutopilot>,
     venue: Venue,
     now: f64,
     k: usize,
@@ -307,10 +356,14 @@ struct Field {
 
 impl Field {
     fn new(n: usize) -> Self {
+        Self::with(n, Exec::Stream)
+    }
+    fn with(n: usize, exec: Exec) -> Self {
         let mut p = small(n);
         p.venue.heading = 40.0;
         let mut live = loaded(&p);
-        live.command(Command::Backend { kind: BackendKind::Mavlink, bind: "127.0.0.1:0".into() }).unwrap();
+        live.real_time = false;
+        live.command(Command::Backend { kind: BackendKind::Mavlink, bind: "127.0.0.1:0".into(), exec }).unwrap();
         let to = live.link.as_ref().unwrap().local_addr().unwrap();
         // Urutan sysid sengaja dibalik terhadap landasan: pemetaan harus dari posisi.
         let pads = p.pads();
@@ -318,7 +371,8 @@ impl Field {
             .map(|i| {
                 let pad = pads[n - 1 - i];
                 let (lat, lon) = p.venue.to_gps(pad[0], pad[1]);
-                let mut f = Fake::new(i as u8 + 1, i % 2 == 1, to, lat, lon);
+                let px4 = exec == Exec::Stream && i % 2 == 1;
+                let mut f = FakeAutopilot::new(i as u8 + 1, px4, to, lat, lon);
                 f.pos = [pad[0] + 0.3, pad[1] - 0.2, 0.0];
                 f
             })
@@ -361,7 +415,7 @@ impl Field {
 }
 
 #[test]
-fn mavlink_fleet_flies_whole_show_on_both_autopilots() {
+fn fake_autopilots_fly_whole_show_over_mavlink_streaming() {
     let mut f = Field::new(6);
     f.launch();
     assert_eq!(f.live.phase, Phase::Running, "{:?}", f.live.alerts);
@@ -386,8 +440,33 @@ fn mavlink_fleet_flies_whole_show_on_both_autopilots() {
     }
 }
 
+/// Found in ArduPilot SITL: with wind and raised position gains the land
+/// detector missed landings and the motors kept running on the ground.
 #[test]
-fn mavlink_refused_arming_cancels_launch() {
+fn drone_still_armed_on_the_ground_is_reported_once() {
+    let mut f = Field::new(3);
+    f.fleet[1].stays_armed = true;
+    f.launch();
+    assert_eq!(f.live.phase, Phase::Running, "{:?}", f.live.alerts);
+    let warned = |f: &Field| f.live.alerts.iter().filter(|a| a.text.contains("motor masih menyala")).count();
+    for _ in 0..40 {
+        f.run(10.0);
+        if warned(&f) > 0 {
+            break;
+        }
+    }
+    f.run(30.0);
+    assert_eq!(warned(&f), 1, "{:?}", f.live.alerts);
+    let id = f.live.units.iter().find(|u| u.mav.as_ref().unwrap().sys == f.fleet[1].sys).unwrap().id.clone();
+    let alert = f.live.alerts.iter().find(|a| a.text.contains("motor masih menyala")).unwrap();
+    assert!(alert.text.contains(&id) && alert.level == "critical", "{}", alert.text);
+    // The others landed and disarmed; the flight is not over while one still runs.
+    assert!(f.fleet.iter().enumerate().all(|(i, v)| v.armed == (i == 1)));
+    assert_eq!(f.live.phase, Phase::Running);
+}
+
+#[test]
+fn fake_autopilot_refusing_to_arm_cancels_launch() {
     let mut f = Field::new(3);
     f.fleet[2].refuse_arm = true;
     f.launch();
@@ -397,7 +476,7 @@ fn mavlink_refused_arming_cancels_launch() {
 }
 
 #[test]
-fn mavlink_pilot_takeover_is_respected() {
+fn fake_autopilot_mode_change_is_treated_as_pilot_takeover() {
     let mut f = Field::new(4);
     f.launch();
     f.run(15.0);
@@ -408,4 +487,109 @@ fn mavlink_pilot_takeover_is_respected() {
     f.live.command(Command::Kill { units: None, confirm: "MATIKAN".into() }).unwrap();
     f.run(1.0);
     assert!(f.fleet.iter().all(|v| !v.armed));
+}
+
+/// Onboard mode against the fake: MAVFTP upload verified by CRC, the file on
+/// the "drone" is that slot's own track, Start hands over the GPS start time,
+/// and Cancel withdraws it. The flight itself is the Lua player's job and is
+/// covered by `tests/lua_player.rs`, not here.
+#[test]
+fn fake_ardupilot_onboard_upload_and_start_handover() {
+    let mut f = Field::with(3, Exec::Onboard);
+    f.run(1.0);
+    f.live.command(Command::ApproveVenue { ok: true }).unwrap();
+    f.live.command(Command::Upload).unwrap();
+    let upload = |l: &Live| l.stages().into_iter().find(|s| s.id == "upload").unwrap();
+    assert_eq!(upload(&f.live).status, "wait");
+    f.run(20.0);
+    let st = upload(&f.live);
+    assert_eq!(st.status, "ok", "{st:?} {:?}", f.live.alerts);
+    assert!(st.detail.contains("CRC"));
+    let show = f.live.show.clone().unwrap();
+    for v in &f.fleet {
+        let file = &v.ftp.files[ONBOARD_PATH];
+        let (slot, _, track) = show_core::track::decode_onboard(file).unwrap();
+        let unit = f.live.units.iter().position(|u| u.mav.as_ref().unwrap().sys == v.sys).unwrap();
+        assert_eq!(f.live.map[slot as usize], Some(unit), "file belongs to the drone on that pad");
+        let t = show.duration() * 0.4;
+        let p = track.pos(t);
+        let want = show.sample(t, slot as usize);
+        assert!((0..3).all(|k| (p[k] as f64 - want[k]).abs() < 0.03));
+    }
+    for (id, _) in CHECKLIST {
+        f.live.command(Command::Check { id: id.into(), ok: true }).unwrap();
+    }
+    f.run(2.0);
+    f.live.command(Command::Authorize { ok: true }).unwrap();
+    assert!(f.live.command(Command::Hold).is_err());
+    f.live.command(Command::Start { countdown: 30.0 }).unwrap();
+    f.run(2.0);
+    let (week, tow) = f.live.start_gps.unwrap();
+    for v in &f.fleet {
+        assert_eq!(v.params["SHOW_CMD"], 1.0);
+        assert_eq!(v.params["SHOW_AUTH"], 1.0);
+        assert_eq!(v.params["SHOW_WEEK"], week as f32);
+        // Each value is exact in a float32 parameter; the player combines
+        // them in integer arithmetic, as done here.
+        assert_eq!(v.params["SHOW_TOW_S"] as u32 * 1000 + v.params["SHOW_TOW_MS"] as u32, tow);
+        assert!(!v.armed, "the station must not arm in onboard mode");
+    }
+    f.live.command(Command::Cancel).unwrap();
+    f.run(0.5);
+    assert!(f.fleet.iter().all(|v| v.params["SHOW_CMD"] == 0.0 && v.params["SHOW_AUTH"] == 0.0));
+}
+
+/// Found in ArduPilot SITL: SYS_STATUS's PREARM_CHECK bit is judged for the
+/// current mode (STABILIZE) and passes before the EKF has a position, but
+/// arming in GUIDED needs one; and GUIDED shapes every setpoint with the WP_
+/// and PSC_*_JERK limits, so a show faster than them is flown late and
+/// overshoots.
+#[test]
+fn readiness_needs_ekf_position_and_enough_motion_limits() {
+    let mut f = Field::with(2, Exec::Onboard);
+    f.fleet[0].ekf = false;
+    f.fleet[1].params.insert("WP_ACC_Z".into(), 1.0);
+    f.run(1.0);
+    f.live.command(Command::ApproveVenue { ok: true }).unwrap();
+    f.live.command(Command::Upload).unwrap();
+    f.run(20.0);
+    let slot_of = |f: &Field, k: usize| f.live.map.iter().position(|m| m.is_some_and(|u| f.live.units[u].mav.as_ref().unwrap().sys == f.fleet[k].sys)).unwrap();
+    let (a, b) = (slot_of(&f, 0), slot_of(&f, 1));
+    assert_eq!(f.live.problem(a).as_deref(), Some("Autopilot belum punya estimasi posisi (EKF)"));
+    let p = f.live.problem(b).unwrap();
+    assert!(p.contains("WP_ACC_Z") && p.contains("percepatan tegak"), "{p}");
+
+    // ArduCopter's default jerk, 5 m/s³, is below what the uploaded keys ask.
+    f.fleet[1].params.insert("WP_ACC_Z".into(), 10.0);
+    f.fleet[1].params.insert("PSC_D_JERK".into(), 5.0);
+    let u = f.live.map[b].unwrap();
+    f.live.units[u].mav.as_mut().unwrap().params = [false; 16];
+    f.run(12.0);
+    let p = f.live.problem(b).unwrap();
+    assert!(p.contains("PSC_D_JERK") && p.contains("jerk tegak"), "{p}");
+
+    // Firmware 4.6 and older: WPNAV_* in cm/s and PSC_JERK_* in m/s³ answer instead.
+    f.fleet[0].ekf = true;
+    for name in ["WP_ACC_Z", "PSC_D_JERK"] {
+        f.fleet[1].params.remove(name);
+    }
+    for name in ["WPNAV_SPEED", "WPNAV_SPEED_UP", "WPNAV_SPEED_DN", "WPNAV_ACCEL", "WPNAV_ACCEL_Z"] {
+        f.fleet[1].params.insert(name.into(), 1000.0);
+    }
+    for name in ["PSC_JERK_XY", "PSC_JERK_Z"] {
+        f.fleet[1].params.insert(name.into(), 30.0);
+    }
+    f.fleet[1].old_names = true;
+    // Forget what was heard so the station asks again.
+    let u = f.live.map[b].unwrap();
+    f.live.units[u].mav.as_mut().unwrap().params = [false; 16];
+    f.run(12.0);
+    assert_eq!(f.live.problem(a), None);
+    assert_eq!(f.live.problem(b), None, "10 m/s from WPNAV_* in cm/s and 30 m/s³ from PSC_JERK_* are enough");
+}
+
+#[test]
+fn gps_time_matches_a_known_instant() {
+    // 2026-01-01T00:00:00Z is GPS week 2399, 345 618 s into the week (18 leap seconds).
+    assert_eq!(gps_time(1_767_225_600.0), (2399, 345_618_000));
 }

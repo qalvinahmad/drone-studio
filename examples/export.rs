@@ -1,5 +1,5 @@
 //! Menulis pertunjukan contoh sebagai .skyc: `cargo run --example export -- keluaran.skyc`
-use kawanan::{choreo::bake::bake, demo, export};
+use drone_studio::{choreo::bake::bake, demo, export};
 
 fn main() -> anyhow::Result<()> {
     let out = std::env::args().nth(1).unwrap_or_else(|| "contoh.skyc".into());

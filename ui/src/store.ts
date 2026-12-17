@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, type LiveFrame } from './api';
+import { STATIC, api, type LiveFrame } from './api';
 import { player } from './player';
 import type { LiveStatus, Project, ProjectItem, Scene, ShowData, ShowInfo } from './types';
 
@@ -83,6 +83,7 @@ export async function boot() {
       try {
         const info = await api.show();
         if (info.revision !== get().show?.info.revision) await adopt(info);
+        if (STATIC) return;
       } catch {
         // Belum ada pertunjukan, atau server sedang tidak terjangkau: coba lagi nanti.
       }
@@ -94,6 +95,52 @@ export async function boot() {
   const projects = await api.projects();
   set({ operator: true, projects });
   if (projects[0]) await openProject(projects[0].id);
+  void follow();
+}
+
+/** Hentikan sementara pengikut saat AI di aplikasi sedang bekerja. */
+export const remote = { paused: false };
+
+/**
+ * Perubahan dari luar editor (klien MCP) diikuti dalam beberapa detik.
+ * Suntingan sendiri yang belum tersimpan selalu menang.
+ */
+async function follow() {
+  try {
+    const s = get();
+    if (!remote.paused && s.saving === 'saved' && !running) {
+      const info = await api.show();
+      if (info.revision > (get().show?.info.revision ?? 0) && get().saving === 'saved') {
+        const project = info.project ? await api.project(info.project) : null;
+        await adoptRemote(project, info);
+      }
+    }
+  } catch {
+    // Belum ada pertunjukan atau server sibuk menghitung: coba lagi nanti.
+  }
+  setTimeout(() => void follow(), 3000);
+}
+
+/**
+ * Pakai versi yang dibuat AI atau klien MCP. Versi sebelumnya masuk riwayat
+ * undo, jadi perubahan AI bisa diurungkan seperti suntingan biasa.
+ */
+export async function adoptRemote(project: Project | null, info: ShowInfo) {
+  const s = get();
+  if (project) {
+    const before = s.project;
+    const same = before?.id === project.id;
+    const scene = project.scenes.some((x) => x.id === s.scene) ? s.scene : project.scenes[0]?.id ?? null;
+    set({
+      project, scene, saving: 'saved', saveError: null, future: [],
+      past: same && before ? [...s.past.slice(-99), before] : [],
+    });
+    lastEdit = { key: '', at: 0 };
+  } else {
+    set({ project: null, scene: null, past: [], future: [] });
+  }
+  await adopt(info);
+  set({ projects: await api.projects() });
 }
 
 export async function openProject(id: string) {

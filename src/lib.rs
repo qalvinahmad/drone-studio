@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod choreo;
 pub mod demo;
 pub mod model;

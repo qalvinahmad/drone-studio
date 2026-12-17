@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub type V3 = [f64; 3];
-pub const MAX_DRONES: usize = 2000;
+pub const MAX_DRONES: usize = 60_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]

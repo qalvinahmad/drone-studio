@@ -29,11 +29,11 @@ use std::{
 struct Ui;
 
 pub struct Current {
-    show: Arc<Show>,
-    report: Report,
-    revision: u64,
+    pub(crate) show: Arc<Show>,
+    pub(crate) report: Report,
+    pub(crate) revision: u64,
     /// `None` bila pertunjukan berasal dari berkas impor.
-    project: Option<String>,
+    pub(crate) project: Option<String>,
 }
 
 pub struct App {
@@ -43,25 +43,31 @@ pub struct App {
     live: Mutex<Live>,
     /// Penyimpanan dan kompilasi diurutkan agar hasil lama tidak menimpa yang baru.
     write: tokio::sync::Mutex<()>,
+    pub(crate) ai: crate::ai::Chats,
 }
 
 pub struct Failure(StatusCode, String);
+impl Failure {
+    pub fn message(&self) -> &str {
+        &self.1
+    }
+}
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         (self.0, Json(json!({ "error": self.1 }))).into_response()
     }
 }
-fn bad(m: impl Into<String>) -> Failure {
+pub(crate) fn bad(m: impl Into<String>) -> Failure {
     Failure(StatusCode::UNPROCESSABLE_ENTITY, m.into())
 }
 fn missing(m: &str) -> Failure {
     Failure(StatusCode::NOT_FOUND, m.into())
 }
-fn internal(e: impl std::fmt::Display) -> Failure {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
-type Res<T> = Result<T, Failure>;
-type S = State<Arc<App>>;
+pub(crate) type Res<T> = Result<T, Failure>;
+pub(crate) type S = State<Arc<App>>;
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -77,6 +83,7 @@ impl App {
             revision: 1.into(),
             live: Mutex::new(Live::new()),
             write: tokio::sync::Mutex::new(()),
+            ai: Default::default(),
         };
         if app.list().is_empty() {
             app.save(&demo::project()).map_err(|e| anyhow::anyhow!(e.1))?;
@@ -89,7 +96,7 @@ impl App {
         self.live().busy()
     }
 
-    fn live(&self) -> MutexGuard<'_, Live> {
+    pub(crate) fn live(&self) -> MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -97,7 +104,7 @@ impl App {
         if valid_id(id) { Ok(self.dir.join("projects").join(format!("{id}.json"))) } else { Err(missing("Proyek tidak ditemukan")) }
     }
 
-    fn read(&self, id: &str) -> Res<Project> {
+    pub(crate) fn read(&self, id: &str) -> Res<Project> {
         let b = std::fs::read(self.file(id)?).map_err(|_| missing("Proyek tidak ditemukan"))?;
         serde_json::from_slice(&b).map_err(|e| bad(format!("Berkas proyek rusak: {e}")))
     }
@@ -109,7 +116,7 @@ impl App {
         std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &path)).map_err(internal)
     }
 
-    fn list(&self) -> Vec<Value> {
+    pub(crate) fn list(&self) -> Vec<Value> {
         let mut v: Vec<(std::time::SystemTime, Value)> = std::fs::read_dir(self.dir.join("projects"))
             .into_iter()
             .flatten()
@@ -133,19 +140,42 @@ impl App {
         c
     }
 
-    fn current(&self) -> Res<Arc<Current>> {
+    pub(crate) fn current(&self) -> Res<Arc<Current>> {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| missing("Belum ada pertunjukan"))
+    }
+
+    /// Revisi pertunjukan aktif; berubah setiap kali sesuatu diterbitkan.
+    pub(crate) fn revision(&self) -> u64 {
+        self.current.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.revision)
+    }
+
+    /// Simpan, hitung ulang, periksa, lalu jadikan aktif. Dipakai editor dan alat AI.
+    pub(crate) async fn commit(self: &Arc<Self>, p: Project) -> Res<Arc<Current>> {
+        p.check().map_err(bad)?;
+        let _g = self.write.lock().await;
+        self.save(&p)?;
+        let b = self.clone();
+        heavy(move || b.publish(bake(&p), Some(p.id.clone()))).await
+    }
+
+    pub(crate) async fn open(self: &Arc<Self>, id: &str) -> Res<(Project, Arc<Current>)> {
+        let _g = self.write.lock().await;
+        let p = self.read(id)?;
+        p.check().map_err(bad)?;
+        let b = self.clone();
+        let c = heavy({ let p = p.clone(); move || b.publish(bake(&p), Some(p.id.clone())) }).await?;
+        Ok((p, c))
     }
 }
 
-fn describe(c: &Current) -> Value {
+pub(crate) fn describe(c: &Current) -> Value {
     json!({
         "revision": c.revision,
         "project": c.project,
         "name": c.show.name,
         "n": c.show.n,
         "rate": c.show.rate,
-        "frames": c.show.frames,
+        "frames": c.show.frames(),
         "duration": c.show.duration(),
         "segments": c.show.segments,
         "notes": c.show.notes,
@@ -156,7 +186,7 @@ fn describe(c: &Current) -> Value {
     })
 }
 
-async fn heavy<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Res<T> {
+pub(crate) async fn heavy<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Res<T> {
     tokio::task::spawn_blocking(f).await.map_err(|_| internal("Perhitungan gagal"))
 }
 
@@ -165,21 +195,19 @@ async fn projects(State(a): S) -> Json<Value> {
 }
 
 async fn open_project(State(a): S, Path(id): Path<String>) -> Res<Json<Value>> {
-    let _g = a.write.lock().await;
-    let p = a.read(&id)?;
-    p.check().map_err(bad)?;
-    let b = a.clone();
-    let c = heavy({ let p = p.clone(); move || b.publish(bake(&p), Some(p.id.clone())) }).await?;
+    let (p, c) = a.open(&id).await?;
     Ok(Json(json!({ "project": p, "show": describe(&c) })))
+}
+
+/// Membaca tanpa mengganti pertunjukan aktif; dipakai antarmuka untuk
+/// mengikuti perubahan dari AI atau klien MCP.
+async fn get_project(State(a): S, Path(id): Path<String>) -> Res<Json<Project>> {
+    Ok(Json(a.read(&id)?))
 }
 
 async fn put_project(State(a): S, Path(id): Path<String>, Json(mut p): Json<Project>) -> Res<Json<Value>> {
     p.id = id;
-    p.check().map_err(bad)?;
-    let _g = a.write.lock().await;
-    a.save(&p)?;
-    let b = a.clone();
-    let c = heavy(move || b.publish(bake(&p), Some(p.id.clone()))).await?;
+    let c = a.commit(p).await?;
     Ok(Json(describe(&c)))
 }
 
@@ -193,17 +221,14 @@ async fn show_info(State(a): S) -> Res<Json<Value>> {
     Ok(Json(describe(&*a.current()?)))
 }
 
-/// Posisi f32 semua bingkai, diikuti warna u8 semua bingkai.
+/// The show in `show-core`'s binary form, evaluated in the browser by the
+/// same code compiled to WebAssembly.
 async fn show_data(State(a): S, Path(rev): Path<u64>) -> Res<Response> {
     let c = a.current()?;
     if c.revision != rev {
         return Err(Failure(StatusCode::CONFLICT, "Versi pertunjukan sudah berganti".into()));
     }
-    let mut out = Vec::with_capacity(c.show.pos.len() * 4 + c.show.col.len());
-    for v in &c.show.pos {
-        out.extend(v.to_le_bytes());
-    }
-    out.extend(&c.show.col);
+    let out = show_core::codec::encode(&c.show.source);
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], out).into_response())
 }
 
@@ -314,15 +339,22 @@ async fn feed(a: Arc<App>, mut s: WebSocket) {
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                // 15 Hz for small fleets; big ones every third tick (5 Hz),
+                // status about once a second.
                 let (frame, status) = {
                     let l = a.live();
-                    (l.frame(), (k % 4 == 0).then(|| l.snapshot()))
+                    let big = l.fleet_size() > 5000;
+                    let skip = big && k % 3 != 0;
+                    let every = if big { 15 } else { 4 };
+                    (if skip { None } else { Some(l.frame()) }, (k % every == 0).then(|| l.snapshot()))
                 };
                 k = k.wrapping_add(1);
                 if let Some(v) = status {
                     if s.send(Message::Text(v.to_string().into())).await.is_err() { return }
                 }
-                if s.send(Message::Binary(frame.into())).await.is_err() { return }
+                if let Some(frame) = frame {
+                    if s.send(Message::Binary(frame.into())).await.is_err() { return }
+                }
             }
             m = s.recv() => match m {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
@@ -404,7 +436,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/me", get(me))
         .route("/api/projects", get(projects))
         // POST karena membuka proyek mengganti pertunjukan aktif.
-        .route("/api/projects/{id}", post(open_project).put(put_project).delete(delete_project))
+        .route("/api/projects/{id}", get(get_project).post(open_project).put(put_project).delete(delete_project))
         .route("/api/show", get(show_info).post(import_show))
         .route("/api/show/{rev}/data", get(show_data))
         .route("/api/image", post(image_to_points))
@@ -414,6 +446,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/live/load", post(live_load))
         .route("/api/live", post(live_command))
         .route("/api/ws", get(socket))
+        .route("/api/ai", get(crate::ai::chat::status).post(crate::ai::chat::send))
+        .route("/mcp", post(crate::ai::mcp::post).get(crate::ai::mcp::stream).delete(crate::ai::mcp::stream))
         .fallback(asset)
         .layer(DefaultBodyLimit::max(200 << 20))
         .layer(middleware::from_fn(guard))
