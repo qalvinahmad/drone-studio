@@ -239,6 +239,24 @@ AP_ROOT=~/ardupilot python3 scripts/sitl_truth.py /tmp/ds-sitl-<pid>            
 Coordinates: x to the audience's right, y away from the audience, z up, in
 metres, with the origin at the centre of the launch pad.
 
+## Tech stack
+
+Rust · React · TypeScript · Vite · mavlink · ardupilot · px4 · MCP · Vercel
+
+## How it works
+
+1. **Design.** You place scenes on a timeline. The engine works out the points of each formation and which drone goes to which point, so that paths do not cross.
+2. **Bake.** The show is stored as formations and the pieces of motion between them, not as a position for every frame. Memory grows with drones and scenes, which is what makes large fleets possible.
+3. **Check.** Distance, height, speed, acceleration, geofence and flight time are checked, including the movement between two samples. A show that breaks a limit cannot be launched.
+4. **Play.** The studio, the simulation, the export and the browser viewer all ask the same Rust code where a drone is at a given time. The viewer runs that code as WebAssembly.
+5. **Fly.** Each drone gets its own file and plays it with a Lua script, timed by GPS. The ground station only authorises and starts the show.
+
+Step 5 has been flown in the ArduPilot simulator only, never on hardware. See [the project status](docs/STATUS.md).
+
+## Documentation
+
+- [Changelog](CHANGELOG.md): what changed and when
+
 ## Contributing
 
 Issues and pull requests are welcome. Please run the Rust tests and the UI
