@@ -140,7 +140,7 @@ Known limits when flying:
 | Studio, Operator, Viewer | Verified in a browser | Playwright with Chrome (`ui/e2e`): load, edit, save, undo, AI pill with an attachment, MCP edits appearing live, operator handoff |
 | Desktop window (macOS) | Manually checked | Built and opened as an app bundle; Windows and Linux not tried |
 | README screenshots and demo GIF | Generated | `scripts/capture-docs.sh` drives the release build with Playwright against a local AI mock |
-| Web demo (read-only Viewer) | Manually checked | Built by `scripts/build-demo.sh` from the real server's output; opened in a browser at <https://drone-studio-demo.vercel.app> |
+| Web demo (read-only Viewer) | Manually checked | Built by `scripts/build-demo.sh` from the real server's output; opened in a browser at <https://qalvinahmad.github.io/drone-studio/> |
 | Viewer at 56,000 drones | Self-consistent | WebAssembly evaluator plus a 17-byte-per-drone binary frame; frame rate depends on the GPU |
 
 ## Before a first flight
