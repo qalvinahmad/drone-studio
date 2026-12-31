@@ -1,0 +1,50 @@
+name: GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - run: sh scripts/build-demo.sh
+      - name: Publish to the gh-pages branch
+        env:
+          SITE: ui/dist-demo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          pages="$RUNNER_TEMP/gh-pages"
+          if git fetch --depth 1 origin gh-pages; then
+            git worktree add -B gh-pages "$pages" FETCH_HEAD
+          else
+            git worktree add --orphan -b gh-pages "$pages"
+          fi
+          git -C "$pages" rm -rfq --ignore-unmatch .
+          cp -a "$SITE"/. "$pages"/
+          touch "$pages/.nojekyll"
+          cd "$pages"
+          git add -A -f
+          if git diff --cached --quiet; then
+            echo "The site has not changed."
+          else
+            git commit -m "Publish the site from $GITHUB_SHA"
+            git push origin HEAD:gh-pages
+          fi
