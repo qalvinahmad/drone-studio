@@ -14,9 +14,9 @@
 [![ArduPilot SITL](https://img.shields.io/badge/ArduPilot%20SITL-3%20drones%2C%20wind%20tested-success)](docs/STATUS.md)
 [![MCP server](https://img.shields.io/badge/MCP-server-6b4fbb)](https://modelcontextprotocol.io)
 [![Status: not flight-ready](https://img.shields.io/badge/status-not%20flight--ready-orange)](docs/STATUS.md)
-[![Live demo](https://img.shields.io/badge/demo-live%20on%20Vercel-000000?logo=vercel&logoColor=white)](https://drone-studio-demo.vercel.app)
+[![Live demo](https://img.shields.io/badge/demo-live%20on%20GitHub%20Pages-0b1130?logo=github&logoColor=white)](https://qalvinahmad.github.io/drone-studio/)
 
-[Live demo](https://drone-studio-demo.vercel.app) ·
+[Live demo](https://qalvinahmad.github.io/drone-studio/) ·
 [Project status](docs/STATUS.md) ·
 [Quick start](#quick-start) ·
 [Flying real drones](#flying-real-drones) ·
@@ -31,7 +31,7 @@ viewer in one program. The engine is Rust; the interface is React and TypeScript
 compiled into the same binary. It is built for large fleets: the target is
 56,000 coordinated drones in one show.
 
-The [live demo](https://drone-studio-demo.vercel.app) plays the bundled show in
+The [live demo](https://qalvinahmad.github.io/drone-studio/) plays the bundled show in
 your browser (read-only; designing, the AI assistant and the operator console
 are in the desktop app).
 
